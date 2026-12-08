@@ -4,9 +4,7 @@ export function useWebSocket(url) {
   const [status, setStatus] = useState('CONNECTING');
   const wsRef = useRef(null);
   const backoffRef = useRef(1000);
-  const maxBackoff = 10000;
-  
-  // Expose a ref to the message handler so we can update it without reconnecting
+  const hasConnectedOnce = useRef(false);
   const messageHandlerRef = useRef(null);
 
   useEffect(() => {
@@ -15,15 +13,19 @@ export function useWebSocket(url) {
 
     function connect() {
       if (!isActive) return;
-      
-      setStatus('CONNECTING');
-      const ws = new EventSource(url);
+
+      setStatus(hasConnectedOnce.current ? 'RECONNECTING' : 'CONNECTING');
+      const ws = new WebSocket(url);
       wsRef.current = ws;
 
       ws.onopen = () => {
-        if (!isActive) return;
+        if (!isActive) {
+          ws.close();
+          return;
+        }
+        hasConnectedOnce.current = true;
+        backoffRef.current = 1000;
         setStatus('CONNECTED');
-        backoffRef.current = 1000; // Reset backoff on success
       };
 
       ws.onmessage = (event) => {
@@ -32,12 +34,15 @@ export function useWebSocket(url) {
         }
       };
 
-      ws.onerror = (err) => {
+      ws.onerror = () => {
+        // Error will be followed by onclose
+      };
+
+      ws.onclose = () => {
         if (!isActive) return;
-        setStatus('DISCONNECTED');
-        ws.close(); // Close it so we can manually backoff
+        setStatus(hasConnectedOnce.current ? 'RECONNECTING' : 'DISCONNECTED');
         timeoutId = setTimeout(connect, backoffRef.current);
-        backoffRef.current = Math.min(backoffRef.current * 1.5, maxBackoff);
+        backoffRef.current = Math.min(backoffRef.current * 1.5, 10000);
       };
     }
 
@@ -47,6 +52,7 @@ export function useWebSocket(url) {
       isActive = false;
       clearTimeout(timeoutId);
       if (wsRef.current) {
+        wsRef.current.onclose = null;
         wsRef.current.close();
       }
     };

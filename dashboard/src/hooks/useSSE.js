@@ -31,7 +31,7 @@ export function useSSE(url) {
         }
       };
 
-      es.onerror = (err) => {
+      es.onerror = () => {
         if (!isActive) return;
         setStatus('DISCONNECTED');
         es.close();

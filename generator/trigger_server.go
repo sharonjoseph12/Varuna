@@ -12,7 +12,7 @@ import (
 // TriggerServer handles HTTP trigger endpoints for judge-controllable demo events.
 // All endpoints are POST except /status (GET). Events are repeatable without restart.
 type TriggerServer struct {
-	gen       *Generator
+	gen        *Generator
 	zoneLookup func(name string) (lat, lon float64, ok bool)
 }
 
@@ -24,12 +24,12 @@ func NewTriggerServer(g *Generator, zoneLookup func(string) (float64, float64, b
 // ListenAndServe starts the HTTP server on the configured port and blocks until ctx is done.
 func (ts *TriggerServer) ListenAndServe(ctx context.Context, port int) error {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/trigger/dark-transit", ts.handleDarkTransit)
-	mux.HandleFunc("/trigger/loitering", ts.handleLoitering)
-	mux.HandleFunc("/trigger/duplicate-mmsi", ts.handleDuplicateMMSI)
-	mux.HandleFunc("/trigger/geofence-crossing", ts.handleGeofenceCrossing)
-	mux.HandleFunc("/trigger/reset", ts.handleReset)
-	mux.HandleFunc("/status", ts.handleStatus)
+	mux.HandleFunc("/trigger/dark-transit", ts.withCORS(ts.handleDarkTransit))
+	mux.HandleFunc("/trigger/loitering", ts.withCORS(ts.handleLoitering))
+	mux.HandleFunc("/trigger/duplicate-mmsi", ts.withCORS(ts.handleDuplicateMMSI))
+	mux.HandleFunc("/trigger/geofence-crossing", ts.withCORS(ts.handleGeofenceCrossing))
+	mux.HandleFunc("/trigger/reset", ts.withCORS(ts.handleReset))
+	mux.HandleFunc("/status", ts.withCORS(ts.handleStatus))
 
 	srv := &http.Server{Addr: fmt.Sprintf(":%d", port), Handler: mux}
 	go func() {
@@ -43,6 +43,19 @@ func (ts *TriggerServer) ListenAndServe(ctx context.Context, port int) error {
 	return nil
 }
 
+func (ts *TriggerServer) withCORS(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next(w, r)
+	}
+}
+
 // POST /trigger/dark-transit?vessel=ID&silence_s=45&variant=plausible|jump
 func (ts *TriggerServer) handleDarkTransit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -50,14 +63,15 @@ func (ts *TriggerServer) handleDarkTransit(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	id := r.URL.Query().Get("vessel")
+	if id == "" {
+		id = "vessel-0000"
+	}
 	silenceS, _ := strconv.Atoi(r.URL.Query().Get("silence_s"))
 	variant := DarkVariant(r.URL.Query().Get("variant"))
 	if variant != VariantJump {
 		variant = VariantPlausible
 	}
-	if !ts.gen.ApplyEvent(id, func(v *VesselState) {
-		applyDarkTransit(v, silenceS, variant)
-	}) {
+	if !ts.gen.TriggerDarkTransit(id, silenceS, variant) {
 		http.Error(w, "vessel not found", http.StatusNotFound)
 		return
 	}
@@ -74,10 +88,11 @@ func (ts *TriggerServer) handleLoitering(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	id := r.URL.Query().Get("vessel")
+	if id == "" {
+		id = "vessel-0002"
+	}
 	durationS, _ := strconv.Atoi(r.URL.Query().Get("duration_s"))
-	if !ts.gen.ApplyEvent(id, func(v *VesselState) {
-		applyLoitering(v, durationS)
-	}) {
+	if !ts.gen.TriggerLoitering(id, durationS) {
 		http.Error(w, "vessel not found", http.StatusNotFound)
 		return
 	}
@@ -94,14 +109,15 @@ func (ts *TriggerServer) handleDuplicateMMSI(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	id := r.URL.Query().Get("vessel")
+	if id == "" {
+		id = "vessel-0001"
+	}
 	targetMMSI := r.URL.Query().Get("target_mmsi")
 	if targetMMSI == "" {
 		http.Error(w, "target_mmsi required", http.StatusBadRequest)
 		return
 	}
-	if !ts.gen.ApplyEvent(id, func(v *VesselState) {
-		applyDuplicateMMSI(v, targetMMSI)
-	}) {
+	if !ts.gen.TriggerDuplicateMMSI(id, targetMMSI) {
 		http.Error(w, "vessel not found", http.StatusNotFound)
 		return
 	}
@@ -118,6 +134,9 @@ func (ts *TriggerServer) handleGeofenceCrossing(w http.ResponseWriter, r *http.R
 		return
 	}
 	id := r.URL.Query().Get("vessel")
+	if id == "" {
+		id = "vessel-0003"
+	}
 	zoneName := r.URL.Query().Get("zone")
 	if zoneName == "" {
 		http.Error(w, "zone required", http.StatusBadRequest)
@@ -128,9 +147,7 @@ func (ts *TriggerServer) handleGeofenceCrossing(w http.ResponseWriter, r *http.R
 		http.Error(w, "zone not found", http.StatusNotFound)
 		return
 	}
-	if !ts.gen.ApplyEvent(id, func(v *VesselState) {
-		applyGeofenceCrossing(v, zoneName, zoneLat, zoneLon)
-	}) {
+	if !ts.gen.TriggerGeofenceCrossing(id, zoneName, zoneLat, zoneLon) {
 		http.Error(w, "vessel not found", http.StatusNotFound)
 		return
 	}
@@ -147,7 +164,12 @@ func (ts *TriggerServer) handleReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.URL.Query().Get("vessel")
-	if !ts.gen.ApplyEvent(id, func(v *VesselState) { resetEvent(v) }) {
+	if id == "" || id == "all" {
+		ts.gen.ResetAll()
+		jsonOK(w, map[string]interface{}{"ok": true, "vessel_id": "all", "event": "reset"})
+		return
+	}
+	if !ts.gen.ResetVessel(id) {
 		http.Error(w, "vessel not found", http.StatusNotFound)
 		return
 	}
@@ -156,20 +178,14 @@ func (ts *TriggerServer) handleReset(w http.ResponseWriter, r *http.Request) {
 
 // GET /status — returns JSON list of all vessels with active events
 func (ts *TriggerServer) handleStatus(w http.ResponseWriter, r *http.Request) {
-	ids := ts.gen.AllVesselIDs()
 	type entry struct {
 		VesselID string `json:"vessel_id"`
 		Event    string `json:"event"`
 	}
-	var active []entry
-	ts.gen.mu.RLock()
-	for _, v := range ts.gen.vessels {
-		if v.ActiveEvent != EventNone {
-			active = append(active, entry{VesselID: v.ID, Event: eventName(v.ActiveEvent)})
-		}
+	active := make([]entry, 0)
+	for id, ev := range ts.gen.ActiveEventsSnapshot() {
+		active = append(active, entry{VesselID: id, Event: ev})
 	}
-	ts.gen.mu.RUnlock()
-	_ = ids
 	jsonOK(w, map[string]interface{}{"ok": true, "active_events": active})
 }
 

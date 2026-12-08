@@ -10,7 +10,7 @@ import (
 // silenceS is how long the vessel will be silent. variant controls reappearance.
 func applyDarkTransit(v *VesselState, silenceS int, variant DarkVariant) {
 	if silenceS <= 0 {
-		silenceS = 45 // default silence window matches demo script
+		silenceS = 18 // responsive demo window (exceeds coastal demo tolerance)
 	}
 	v.ActiveEvent = EventDarkTransit
 	v.DarkUntil = time.Now().Add(time.Duration(silenceS) * time.Second)
@@ -36,12 +36,17 @@ func applyDuplicateMMSI(v *VesselState, targetMMSI string) {
 	v.DuplicateMMSI = targetMMSI
 }
 
-// applyGeofenceCrossing steers the vessel toward the named zone's centroid.
-func applyGeofenceCrossing(v *VesselState, zoneName string, zoneLat, zoneLon float64) {
+// applyGeofenceCrossing stages the vessel just south of the zone edge and steers north across it.
+func applyGeofenceCrossing(v *VesselState, zoneName string, edgeLat, edgeLon float64) {
 	v.ActiveEvent = EventGeofenceCrossing
 	v.TargetZone = zoneName
-	v.HeadingDeg = bearingTo(v.Lat, v.Lon, zoneLat, zoneLon)
-	v.SpeedKnots = 18 // full speed toward zone
+	// Stage ~650m outside southern edge (well past 100m hysteresis) so crossing occurs within ~1.5s
+	if HaversineDistanceKm(v.Lat, v.Lon, edgeLat, edgeLon) > 25 || v.Lat >= edgeLat {
+		v.Lat = edgeLat - 0.006
+		v.Lon = edgeLon
+	}
+	v.HeadingDeg = bearingTo(v.Lat, v.Lon, edgeLat+0.25, edgeLon)
+	v.SpeedKnots = 32
 }
 
 // resetEvent cancels any active event and restores normal operation.
@@ -53,15 +58,19 @@ func resetEvent(v *VesselState) {
 	v.SpeedKnots = 8 + rand.Float64()*10
 }
 
-// tickEvent is called each update cycle to expire events that have finished.
+// tickEvent is called each update cycle to advance/expire active scripted events.
 func tickEvent(v *VesselState) {
 	switch v.ActiveEvent {
 	case EventDarkTransit:
 		if time.Now().After(v.DarkUntil) {
 			if v.DarkVariant == VariantJump {
 				// Kinematic jump: teleport to physically implausible position
-				v.Lat += 5.0 + rand.Float64()*5.0
-				v.Lon += 5.0 + rand.Float64()*5.0
+				v.Lat += 3.5 + rand.Float64()*2.0
+				v.Lon += 3.5 + rand.Float64()*2.0
+			} else {
+				// Plausible transit: emerge slightly across the boundary along heading
+				v.Lat += math.Cos(deg2rad(v.HeadingDeg)) * 0.03
+				v.Lon += math.Sin(deg2rad(v.HeadingDeg)) * 0.03
 			}
 			v.ActiveEvent = EventNone
 			v.DarkUntil = time.Time{}

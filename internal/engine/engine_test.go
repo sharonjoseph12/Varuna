@@ -376,6 +376,158 @@ func TestPointInPolygon(t *testing.T) {
 	}
 }
 
+// --- Absence, Loitering & TrustBuffer Tests ---
+
+func TestAbsenceFiresBeforeReappearance(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.StorePath = ""
+	cfg.TickIntervalMs = 10
+	zones := []Zone{
+		{
+			ID: "coastal-test", Name: "Coastal Test Zone", Type: "coastal",
+			Polygon:             [][2]float64{{8.5, 78.0}, {9.5, 78.0}, {9.5, 79.5}, {8.5, 79.5}},
+			HysteresisMarginDeg: 0.001,
+			SilenceToleranceSec: 1, // 1s for fast deterministic test
+			BoundaryBufferKm:    5,
+		},
+		{
+			ID: "ocean-test", Name: "Open Ocean Test", Type: "open_ocean",
+			Polygon:             [][2]float64{{20.0, 60.0}, {22.0, 60.0}, {22.0, 62.0}, {20.0, 62.0}},
+			HysteresisMarginDeg: 0.005,
+			SilenceToleranceSec: 3600,
+			BoundaryBufferKm:    20,
+		},
+	}
+	eng := NewEngine(cfg, zones)
+	defer eng.Close()
+
+	in := make(chan AISMessage, 1000)
+	go eng.Ingest(in)
+	go func() {
+		for range eng.Positions() {
+		}
+	}()
+
+	now := time.Now().UnixMilli()
+	// Coastal vessel near boundary, last seen 1.5s ago (> 1s coastal tolerance)
+	in <- AISMessage{
+		VesselID: "V-DARK-TEST", MMSI: "555000001",
+		Lat: 8.48, Lon: 78.5, HeadingDeg: 0, SpeedKnots: 12,
+		TimestampMs: now - 1500,
+	}
+	// Open ocean vessel near boundary, last seen 5s ago (< 3600s open ocean tolerance)
+	in <- AISMessage{
+		VesselID: "V-OCEAN-TEST", MMSI: "555000002",
+		Lat: 19.95, Lon: 61.0, HeadingDeg: 0, SpeedKnots: 12,
+		TimestampMs: now - 5000,
+	}
+
+	// Wait for tick absence check BEFORE any reappearance
+	time.Sleep(150 * time.Millisecond)
+
+	darkFired := false
+	oceanFired := false
+drainDark:
+	for {
+		select {
+		case a := <-eng.Alerts():
+			if a.Type == "suspected_dark_transit" && a.VesselID == "V-DARK-TEST" {
+				darkFired = true
+				if a.Confidence <= 0 {
+					t.Errorf("expected positive confidence, got %v", a.Confidence)
+				}
+				if len(a.ReasoningTrace.InputsEvaluated) == 0 {
+					t.Error("expected non-empty reasoning trace")
+				}
+			}
+			if a.VesselID == "V-OCEAN-TEST" {
+				oceanFired = true
+			}
+		default:
+			break drainDark
+		}
+	}
+
+	if !darkFired {
+		t.Error("expected suspected_dark_transit before vessel reappearance")
+	}
+	if oceanFired {
+		t.Error("open ocean vessel should not fire absence alert after 5s")
+	}
+
+	// Reappear inside coastal zone (boundary crossing during dark period)
+	in <- AISMessage{
+		VesselID: "V-DARK-TEST", MMSI: "555000001",
+		Lat: 8.55, Lon: 78.5, HeadingDeg: 0, SpeedKnots: 12,
+		TimestampMs: time.Now().UnixMilli(),
+	}
+	close(in)
+	time.Sleep(100 * time.Millisecond)
+
+	crossingFlagged := false
+drainReappear:
+	for {
+		select {
+		case a := <-eng.Alerts():
+			if a.Type == "suspected_dark_transit" && a.VesselID == "V-DARK-TEST" {
+				if v, ok := a.Evidence["suspected_zone_crossing"].(bool); ok && v {
+					crossingFlagged = true
+				}
+			}
+		default:
+			break drainReappear
+		}
+	}
+	if !crossingFlagged {
+		t.Error("expected suspected_zone_crossing on reappearance inside boundary")
+	}
+}
+
+func TestLoiteringAndTrustBuffer(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.StorePath = ""
+	cfg.LoiterTimeWindowSec = 30
+	zones := DefaultZones()
+	eng := NewEngine(cfg, zones)
+	defer eng.Close()
+
+	in := make(chan AISMessage, 1000)
+	go eng.Ingest(in)
+	go func() {
+		for range eng.Positions() {
+		}
+	}()
+
+	ts := time.Now().UnixMilli()
+	// Send 30 slow messages (also exercises TrustBuffer > 10 without panic)
+	for i := 0; i < 30; i++ {
+		in <- AISMessage{
+			VesselID: "V-LOITER-TEST", MMSI: "666000001",
+			Lat: 9.0 + float64(i%3)*0.0001, Lon: 78.5 + float64(i%3)*0.0001,
+			HeadingDeg: 90, SpeedKnots: 1.5,
+			TimestampMs: ts + int64(i)*2000, // 60s total > 30s
+		}
+	}
+	close(in)
+	time.Sleep(150 * time.Millisecond)
+
+	loiterFired := false
+drainLoiter:
+	for {
+		select {
+		case a := <-eng.Alerts():
+			if a.Type == "suspected_illegal_fishing" && a.VesselID == "V-LOITER-TEST" {
+				loiterFired = true
+			}
+		default:
+			break drainLoiter
+		}
+	}
+	if !loiterFired {
+		t.Error("expected suspected_illegal_fishing loitering alert")
+	}
+}
+
 // --- Throughput Benchmark ---
 
 func BenchmarkThroughput(b *testing.B) {

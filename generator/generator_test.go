@@ -71,6 +71,16 @@ func TestDarkTransitEvent(t *testing.T) {
 		t.Fatalf("unexpected status %d", resp.StatusCode)
 	}
 
+	// Drain any pre-trigger messages already buffered in out before the POST took effect.
+drainPre:
+	for {
+		select {
+		case <-out:
+		default:
+			break drainPre
+		}
+	}
+
 	// Drain messages for 1.5 seconds; target vessel should not appear
 	deadline := time.Now().Add(1500 * time.Millisecond)
 	var darkCount int

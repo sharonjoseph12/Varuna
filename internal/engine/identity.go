@@ -1,6 +1,9 @@
 package engine
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 // mmsiState tracks the last known position per MMSI for identity-conflict detection.
 type mmsiState struct {
@@ -10,61 +13,79 @@ type mmsiState struct {
 }
 
 // checkIdentityConflict detects same MMSI broadcasting from kinematically impossible positions.
-// ponytail: few lines of comparison logic, reuses existing per-vessel state
+// Uses O(1) mmsiLast index instead of scanning all vessels.
 func (e *Engine) checkIdentityConflict(msg AISMessage, ingestTime time.Time) {
 	if msg.MMSI == "" {
 		return
 	}
 
-	e.vesselsMu.RLock()
-	// Find the last known state for this MMSI across all vessels
-	var prev *mmsiState
-	for _, vs := range e.vessels {
-		if vs.MMSI == msg.MMSI && vs.VesselID != msg.VesselID && vs.LastSeen > 0 {
-			prev = &mmsiState{
-				lat:         vs.LastLat,
-				lon:         vs.LastLon,
-				timestampMs: vs.LastSeen,
-				vesselID:    vs.VesselID,
-			}
-			break
+	prev, exists := e.mmsiLast[msg.MMSI]
+	if !exists {
+		e.mmsiLast[msg.MMSI] = mmsiState{
+			lat:         msg.Lat,
+			lon:         msg.Lon,
+			timestampMs: msg.TimestampMs,
+			vesselID:    msg.VesselID,
 		}
-	}
-	e.vesselsMu.RUnlock()
-
-	if prev == nil {
 		return
 	}
 
-	// Check kinematic impossibility
-	distKm := haversineKm(prev.lat, prev.lon, msg.Lat, msg.Lon)
-	elapsedMs := msg.TimestampMs - prev.timestampMs
-	if elapsedMs <= 0 {
-		return // same timestamp or out of order
+	// Update latest sighting if this is same vessel or newer timestamp
+	if prev.vesselID == msg.VesselID {
+		e.mmsiLast[msg.MMSI] = mmsiState{
+			lat:         msg.Lat,
+			lon:         msg.Lon,
+			timestampMs: msg.TimestampMs,
+			vesselID:    msg.VesselID,
+		}
+		return
 	}
 
+	elapsedMs := msg.TimestampMs - prev.timestampMs
+	if elapsedMs < 0 {
+		return // out of order
+	}
+
+	distKm := haversineKm(prev.lat, prev.lon, msg.Lat, msg.Lon)
 	elapsedHrs := float64(elapsedMs) / 3600000.0
 	maxPossibleKm := e.cfg.MaxVesselSpeedKnots * 1.852 * elapsedHrs
 
-	if distKm <= maxPossibleKm {
-		return // plausible — no conflict
+	// If same timestamp (elapsedMs == 0), any separation > 1km is physically impossible
+	if elapsedMs == 0 && distKm <= 1.0 {
+		return
+	}
+	if elapsedMs > 0 && distKm <= maxPossibleKm {
+		e.mmsiLast[msg.MMSI] = mmsiState{
+			lat:         msg.Lat,
+			lon:         msg.Lon,
+			timestampMs: msg.TimestampMs,
+			vesselID:    msg.VesselID,
+		}
+		return
 	}
 
+	// Cooldown per (MMSI, vessel pair) so high-rate spoofing doesn't flood identical alerts
+	pairKey := msg.MMSI + "|" + prev.vesselID + "|" + msg.VesselID
+	if lastAlert, ok := e.conflictCooldown[pairKey]; ok && msg.TimestampMs-lastAlert < 5000 {
+		return
+	}
+	e.conflictCooldown[pairKey] = msg.TimestampMs
+
 	alert := Alert{
-		AlertID:   newAlertID(),
-		Type:      "identity_conflict",
-		VesselID:  msg.VesselID,
-		Timestamp: time.UnixMilli(msg.TimestampMs).UTC().Format(time.RFC3339),
-		Position:  LatLon{Lat: msg.Lat, Lon: msg.Lon},
-		Zone:      "", // identity conflict is zone-independent
-		Confidence: 0.95, // near-certain — it's a physical impossibility
+		AlertID:    e.newAlertID(),
+		Type:       "identity_conflict",
+		VesselID:   msg.VesselID,
+		Timestamp:  time.UnixMilli(msg.TimestampMs).UTC().Format(time.RFC3339),
+		Position:   LatLon{Lat: msg.Lat, Lon: msg.Lon},
+		Zone:       "Cross-Zone MMSI",
+		Confidence: 0.95,
 		Evidence: map[string]interface{}{
-			"mmsi":                    msg.MMSI,
-			"conflicting_vessel_id":   prev.vesselID,
-			"conflicting_position":    LatLon{Lat: prev.lat, Lon: prev.lon},
-			"distance_km":            distKm,
-			"elapsed_seconds":        float64(elapsedMs) / 1000,
-			"max_possible_km":        maxPossibleKm,
+			"mmsi":                   msg.MMSI,
+			"conflicting_vessel_id":  prev.vesselID,
+			"conflicting_position":   LatLon{Lat: prev.lat, Lon: prev.lon},
+			"distance_km":            math.Round(distKm*10) / 10,
+			"elapsed_seconds":        math.Round(float64(elapsedMs)/100) / 10,
+			"max_possible_km":        math.Round(maxPossibleKm*100) / 100,
 			"max_vessel_speed_knots": e.cfg.MaxVesselSpeedKnots,
 		},
 		ReasoningTrace: ReasoningTrace{
@@ -73,8 +94,8 @@ func (e *Engine) checkIdentityConflict(msg AISMessage, ingestTime time.Time) {
 			},
 			ThresholdsUsed: map[string]float64{
 				"max_vessel_speed_knots": e.cfg.MaxVesselSpeedKnots,
-				"distance_km":           distKm,
-				"max_possible_km":       maxPossibleKm,
+				"distance_km":            math.Round(distKm*10) / 10,
+				"max_possible_km":        math.Round(maxPossibleKm*100) / 100,
 			},
 			ModalitiesAvailable: []string{"ais"},
 			EngineVersion:       "identity-v1",

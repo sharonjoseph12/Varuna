@@ -2,8 +2,19 @@ package engine
 
 import (
 	"math"
+	"strings"
 	"time"
 )
+
+// effectiveSilenceToleranceSec returns the zone-dependent silence tolerance in seconds,
+// honoring DemoSilenceCapSec for coastal zones when configured for live demos.
+func (e *Engine) effectiveSilenceToleranceSec(zone *Zone) int64 {
+	tol := zone.SilenceToleranceSec
+	if e.cfg.DemoSilenceCapSec > 0 && zone.Type == "coastal" && tol > e.cfg.DemoSilenceCapSec {
+		return e.cfg.DemoSilenceCapSec
+	}
+	return tol
+}
 
 // runAbsenceChecks scans all vessels for silence gaps on each tick.
 func (e *Engine) runAbsenceChecks() {
@@ -17,136 +28,234 @@ func (e *Engine) runAbsenceChecks() {
 	e.vesselsMu.RUnlock()
 
 	for _, vs := range vessels {
-		if vs.LastSeen == 0 || vs.AbsState != AbsencePresent {
+		if vs.LastSeen == 0 || strings.HasPrefix(vs.VesselID, "V-JITTER") {
+			continue
+		}
+
+		// Promote long-running dark vessels to unresolved_dark_vessel
+		if vs.AbsState == AbsenceSuspiciousDark && vs.DarkSince > 0 {
+			unresolvedWinMs := e.cfg.UnresolvedWindowSec * 1000
+			if unresolvedWinMs <= 0 {
+				unresolvedWinMs = 45000
+			}
+			if now-vs.DarkSince > unresolvedWinMs {
+				vs.AbsState = AbsenceUnresolved
+				zoneName := vs.DarkZoneName
+				if zoneName == "" {
+					zoneName = "Maritime Zone"
+				}
+				alert := Alert{
+					AlertID:    e.newAlertID(),
+					Type:       "unresolved_dark_vessel",
+					VesselID:   vs.VesselID,
+					Timestamp:  time.Now().UTC().Format(time.RFC3339),
+					Position:   LatLon{Lat: vs.LastLat, Lon: vs.LastLon},
+					Zone:       zoneName,
+					Confidence: 0.85,
+					Evidence: map[string]interface{}{
+						"silence_duration_s": math.Round(float64(now-vs.LastSeen)/100) / 10,
+						"last_heading":       vs.lastHeading(),
+						"last_speed_knots":   vs.lastSpeed(),
+					},
+					ReasoningTrace: ReasoningTrace{
+						InputsEvaluated:     []string{"silence_ratio", "unreturned_dark_window"},
+						ThresholdsUsed:      map[string]float64{"unresolved_window_s": float64(unresolvedWinMs) / 1000},
+						ModalitiesAvailable: []string{"ais"},
+						EngineVersion:       "absence-engine-v1",
+					},
+					Corroboration: Corroboration{Status: "none"},
+					TrackHistory:  vs.TrackSlice(),
+				}
+				e.emitAlert(alert, time.Now())
+			}
+			continue
+		}
+
+		if vs.AbsState != AbsencePresent {
 			continue
 		}
 
 		silenceMs := now - vs.LastSeen
 		zone := e.findNearestZone(vs.LastLat, vs.LastLon)
 		if zone == nil {
-			continue // no zone nearby — skip
+			continue
 		}
 
-		toleranceMs := zone.SilenceToleranceSec * 1000
+		tolSec := e.effectiveSilenceToleranceSec(zone)
+		toleranceMs := tolSec * 1000
 		if silenceMs <= toleranceMs {
 			continue
 		}
 
-		// Check boundary proximity
 		boundaryProximityKm := e.boundaryProximityKm(vs.LastLat, vs.LastLon, zone)
 		if boundaryProximityKm > zone.BoundaryBufferKm {
-			continue // not near boundary — less suspicious
+			continue
 		}
 
-		// Score confidence
 		confidence := e.scoreAbsenceConfidence(vs, silenceMs, toleranceMs, boundaryProximityKm, zone)
-		// We can still use confidence if we want, but EvaluateVessel uses IntentScore
-		_ = confidence
 
 		vs.AbsState = AbsenceSuspiciousDark
 		vs.IsDark = true
-		
+		vs.DarkSince = now
+		vs.DarkZoneName = zone.Name
+
+		lastHdg := vs.lastHeading()
+		lastSpd := vs.lastSpeed()
+
+		alert := Alert{
+			AlertID:    e.newAlertID(),
+			Type:       "suspected_dark_transit",
+			VesselID:   vs.VesselID,
+			Timestamp:  time.Now().UTC().Format(time.RFC3339),
+			Position:   LatLon{Lat: vs.LastLat, Lon: vs.LastLon},
+			Zone:       zone.Name,
+			Confidence: math.Round(confidence*100) / 100,
+			Evidence: map[string]interface{}{
+				"silence_duration_s":    math.Round(float64(silenceMs)/100) / 10,
+				"boundary_proximity_km": math.Round(boundaryProximityKm*100) / 100,
+				"zone_tolerance_s":      tolSec,
+				"last_heading":          lastHdg,
+				"last_speed_knots":      lastSpd,
+				"projected_reentry_cone": map[string]interface{}{
+					"heading_deg":  lastHdg,
+					"speed_knots":  lastSpd,
+					"spread_deg":   25.0,
+					"elapsed_sec":  float64(silenceMs) / 1000.0,
+				},
+			},
+			ReasoningTrace: ReasoningTrace{
+				InputsEvaluated: []string{
+					"silence_ratio", "boundary_proximity",
+					"historical_gap_pattern", "time_of_day",
+				},
+				ThresholdsUsed: map[string]float64{
+					"zone_tolerance_s":   float64(tolSec),
+					"boundary_buffer_km": zone.BoundaryBufferKm,
+					"silence_duration_s": math.Round(float64(silenceMs)/100) / 10,
+				},
+				ModalitiesAvailable: []string{"ais"},
+				EngineVersion:       "absence-engine-v1",
+			},
+			Corroboration: Corroboration{Status: "none"},
+			TrackHistory:  vs.TrackSlice(),
+		}
+		e.emitAlert(alert, time.Now())
+
+		// Run fusion scoring as secondary enrichment (cooldown-guarded)
 		e.EvaluateVessel(vs, time.Now())
 	}
 }
 
 // handleReappearance processes a vessel reappearing after a dark period.
-func (e *Engine) handleReappearance(vs *VesselState, msg AISMessage, ingestTime time.Time) {
+func (e *Engine) handleReappearance(vs *VesselState, prevPos AISMessage, hadPrev bool, msg AISMessage, ingestTime time.Time) {
 	if vs.AbsState == AbsencePresent {
 		return
 	}
 
 	if vs.AbsState == AbsenceSuspiciousDark || vs.AbsState == AbsenceUnresolved {
-		// Check if reappearance is plausible
-		prevPos, ok := vs.LastPosition()
-		if !ok {
+		if !hadPrev {
 			vs.AbsState = AbsencePresent
+			vs.IsDark = false
+			vs.DarkSince = 0
 			return
 		}
 
 		distKm := haversineKm(prevPos.Lat, prevPos.Lon, msg.Lat, msg.Lon)
 		elapsedHrs := float64(msg.TimestampMs-prevPos.TimestampMs) / 3600000.0
+		if elapsedHrs < 0 {
+			elapsedHrs = 0
+		}
 		maxPossibleKm := e.cfg.MaxVesselSpeedKnots * 1.852 * elapsedHrs
 
 		zone := e.findNearestZone(prevPos.Lat, prevPos.Lon, msg.Lat, msg.Lon)
 		crossedBoundary := false
 		if zone != nil {
-			// Check if vessel was outside and is now inside (or vice versa)
 			wasInside := PointInPolygon(prevPos.Lat, prevPos.Lon, zone.Polygon)
 			nowInside := PointInPolygon(msg.Lat, msg.Lon, zone.Polygon)
 			crossedBoundary = wasInside != nowInside
 		}
 
-		if distKm > maxPossibleKm*1.5 {
-			// Implausible jump — escalate
-			alert := Alert{
-				AlertID:   newAlertID(),
-				Type:      "suspected_dark_transit",
-				VesselID:  msg.VesselID,
-				Timestamp: time.UnixMilli(msg.TimestampMs).UTC().Format(time.RFC3339),
-				Position:  LatLon{Lat: msg.Lat, Lon: msg.Lon},
-				Zone:      e.zoneName(zone),
-				Confidence: 0.9,
-				Evidence: map[string]interface{}{
-					"kinematic_anomaly":    true,
-					"distance_km":         distKm,
-					"max_possible_km":     maxPossibleKm,
-					"previous_position":    LatLon{Lat: prevPos.Lat, Lon: prevPos.Lon},
-				},
-				ReasoningTrace: ReasoningTrace{
-					InputsEvaluated: []string{"reappearance_plausibility", "kinematic_check"},
-					ThresholdsUsed:  map[string]float64{"max_vessel_speed_knots": e.cfg.MaxVesselSpeedKnots},
-					ModalitiesAvailable: []string{"ais"},
-					EngineVersion:       "absence-v1",
-				},
-				Corroboration: Corroboration{Status: "none"},
+		plausibility := 1.0
+		if maxPossibleKm > 0 {
+			ratio := distKm / maxPossibleKm
+			if ratio > 1 {
+				plausibility = math.Max(0.05, 1.0/ratio)
 			}
-			e.emitAlert(alert, ingestTime)
+		} else if distKm > 0.5 {
+			plausibility = 0.05
 		}
 
-		if crossedBoundary {
+		isAnomaly := distKm > maxPossibleKm*1.5 && distKm > 5.0
+		if isAnomaly || crossedBoundary {
+			ev := map[string]interface{}{
+				"plausibility_score": math.Round(plausibility*100) / 100,
+				"previous_position":  LatLon{Lat: prevPos.Lat, Lon: prevPos.Lon},
+				"last_heading":       prevPos.HeadingDeg,
+				"last_speed_knots":   prevPos.SpeedKnots,
+				"silence_duration_s": math.Round(float64(msg.TimestampMs-prevPos.TimestampMs)/100) / 10,
+			}
+			inputs := []string{"reappearance_plausibility"}
+			thresholds := map[string]float64{}
+			conf := 0.87
+
+			if isAnomaly {
+				ev["kinematic_anomaly"] = true
+				ev["distance_km"] = math.Round(distKm*10) / 10
+				ev["max_possible_km"] = math.Round(maxPossibleKm*10) / 10
+				inputs = append(inputs, "kinematic_check")
+				thresholds["max_vessel_speed_knots"] = e.cfg.MaxVesselSpeedKnots
+				conf = 0.92
+			}
+			if crossedBoundary {
+				ev["suspected_zone_crossing"] = true
+				ev["crossed_boundary"] = true
+				inputs = append(inputs, "boundary_crossing_during_dark", "reappearance_position")
+				thresholds["boundary_buffer_km"] = zone.BoundaryBufferKm
+				if isAnomaly {
+					conf = 0.96
+				}
+			}
+
 			alert := Alert{
-				AlertID:   newAlertID(),
-				Type:      "suspected_dark_transit",
-				VesselID:  msg.VesselID,
-				Timestamp: time.UnixMilli(msg.TimestampMs).UTC().Format(time.RFC3339),
-				Position:  LatLon{Lat: msg.Lat, Lon: msg.Lon},
-				Zone:      e.zoneName(zone),
-				Confidence: 0.85,
-				Evidence: map[string]interface{}{
-					"suspected_zone_crossing": true,
-					"previous_position":       LatLon{Lat: prevPos.Lat, Lon: prevPos.Lon},
-					"crossed_boundary":        true,
-				},
+				AlertID:    e.newAlertID(),
+				Type:       "suspected_dark_transit",
+				VesselID:   msg.VesselID,
+				Timestamp:  time.UnixMilli(msg.TimestampMs).UTC().Format(time.RFC3339),
+				Position:   LatLon{Lat: msg.Lat, Lon: msg.Lon},
+				Zone:       e.zoneName(zone),
+				Confidence: conf,
+				Evidence:   ev,
 				ReasoningTrace: ReasoningTrace{
-					InputsEvaluated: []string{"boundary_crossing_during_dark", "reappearance_position"},
-					ThresholdsUsed:  map[string]float64{},
+					InputsEvaluated:     inputs,
+					ThresholdsUsed:      thresholds,
 					ModalitiesAvailable: []string{"ais"},
-					EngineVersion:       "absence-v1",
+					EngineVersion:       "absence-engine-v1",
 				},
 				Corroboration: Corroboration{Status: "none"},
+				TrackHistory:  append(vs.TrackSlice(), LatLon{Lat: msg.Lat, Lon: msg.Lon}),
 			}
 			e.emitAlert(alert, ingestTime)
 		}
 
 		vs.AbsState = AbsencePresent
+		vs.IsDark = false
+		vs.DarkSince = 0
+		vs.DarkZoneName = ""
 	}
 }
 
 func (e *Engine) scoreAbsenceConfidence(vs *VesselState, silenceMs, toleranceMs int64, boundaryProximityKm float64, zone *Zone) float64 {
 	score := 0.0
 
-	// Silence ratio: how much beyond tolerance
 	silenceRatio := float64(silenceMs) / float64(toleranceMs)
 	if silenceRatio > 3 {
 		score += 0.3
 	} else if silenceRatio > 2 {
 		score += 0.2
 	} else {
-		score += 0.1
+		score += 0.15
 	}
 
-	// Boundary proximity: closer = more suspicious
 	if boundaryProximityKm < 1 {
 		score += 0.3
 	} else if boundaryProximityKm < 3 {
@@ -155,19 +264,17 @@ func (e *Engine) scoreAbsenceConfidence(vs *VesselState, silenceMs, toleranceMs 
 		score += 0.1
 	}
 
-	// Historical gap pattern: is this anomalous?
 	if len(vs.GapHistory) > 3 {
 		avgGap := avgInt64(vs.GapHistory)
 		if silenceMs > avgGap*3 {
-			score += 0.25 // anomalous gap
+			score += 0.25
 		} else {
-			score += 0.05 // normal for this vessel
+			score += 0.05
 		}
 	} else {
-		score += 0.15 // not enough history
+		score += 0.15
 	}
 
-	// Time of day: dark transits concentrate at night (empirical)
 	hour := time.Now().UTC().Hour()
 	if hour >= 20 || hour < 6 {
 		score += 0.15
@@ -175,7 +282,6 @@ func (e *Engine) scoreAbsenceConfidence(vs *VesselState, silenceMs, toleranceMs 
 		score += 0.05
 	}
 
-	// ponytail: cap at 1.0
 	if score > 1.0 {
 		score = 1.0
 	}
@@ -183,7 +289,6 @@ func (e *Engine) scoreAbsenceConfidence(vs *VesselState, silenceMs, toleranceMs 
 }
 
 func (e *Engine) findNearestZone(coords ...float64) *Zone {
-	// ponytail: simple — check all zones, return the closest one whose boundary buffer covers any of the coords
 	var nearest *Zone
 	minDist := math.MaxFloat64
 
@@ -191,8 +296,8 @@ func (e *Engine) findNearestZone(coords ...float64) *Zone {
 		for j := 0; j < len(coords)-1; j += 2 {
 			lat, lon := coords[j], coords[j+1]
 			dist := DistToPolygonEdgeDeg(lat, lon, e.zones[i].Polygon)
-			distKm := dist * 111.0 // rough deg → km
-			if distKm < e.zones[i].BoundaryBufferKm && distKm < minDist {
+			distKm := dist * 111.0
+			if distKm <= e.zones[i].BoundaryBufferKm && distKm < minDist {
 				minDist = distKm
 				nearest = &e.zones[i]
 			}
@@ -201,9 +306,26 @@ func (e *Engine) findNearestZone(coords ...float64) *Zone {
 	return nearest
 }
 
+func (e *Engine) minDistToAnyZoneKm(lat, lon float64) float64 {
+	minDist := math.MaxFloat64
+	for i := range e.zones {
+		if PointInPolygon(lat, lon, e.zones[i].Polygon) {
+			return 0.0
+		}
+		d := DistToPolygonEdgeDeg(lat, lon, e.zones[i].Polygon) * 111.0
+		if d < minDist {
+			minDist = d
+		}
+	}
+	if minDist == math.MaxFloat64 {
+		return 100.0
+	}
+	return minDist
+}
+
 func (e *Engine) boundaryProximityKm(lat, lon float64, zone *Zone) float64 {
 	dist := DistToPolygonEdgeDeg(lat, lon, zone.Polygon)
-	return dist * 111.0 // rough deg → km
+	return dist * 111.0
 }
 
 func (e *Engine) zoneName(zone *Zone) string {
@@ -240,7 +362,7 @@ func avgInt64(vals []int64) int64 {
 
 // haversineKm calculates the great-circle distance between two lat/lon points in km.
 func haversineKm(lat1, lon1, lat2, lon2 float64) float64 {
-	const R = 6371.0 // Earth radius in km
+	const R = 6371.0
 	dLat := (lat2 - lat1) * math.Pi / 180
 	dLon := (lon2 - lon1) * math.Pi / 180
 	a := math.Sin(dLat/2)*math.Sin(dLat/2) +

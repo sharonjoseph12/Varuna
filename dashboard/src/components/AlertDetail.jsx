@@ -1,112 +1,262 @@
+import { useState } from 'react';
 import { translateReasoning } from '../utils/reasoningTrace';
 import { exportLeadPackage } from '../utils/exportLead';
 
-export default function AlertDetail({ alert, getFormatClass, formatType }) {
-  const reasoningText = translateReasoning(alert.reasoning_trace, alert.evidence);
+export default function AlertDetail({ alert, meta, onFocusAlert }) {
+  const [showRaw, setShowRaw] = useState(false);
+  const reasoningText = translateReasoning(alert.reasoning_trace, alert.evidence, alert);
+  const ev = alert.evidence || {};
+  const corrStatus = alert.corroboration?.status || 'none';
+  const isCorroborated = corrStatus === 'corroborated';
+  const isStub = Boolean(ev.stub);
 
   return (
-    <div style={{ 
-      margin: '0 8px 16px 8px', 
-      padding: '16px', 
-      backgroundColor: 'rgba(0,0,0,0.2)', 
-      borderRadius: '8px',
-      borderLeft: '4px solid var(--color-' + alert.type.replace(/suspected_/, '').split('_')[0] + ')',
-      fontSize: '13px'
-    }}>
-      <div style={{ marginBottom: '12px' }}>
-        <strong>Reasoning Trace</strong>
-        <p style={{ marginTop: '4px', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
-          {reasoningText}
-        </p>
-        
-        {/* Intelligence Fusion Evidence Panel */}
-        {alert.evidence && (alert.evidence.trust_score !== undefined || alert.evidence.intent_score !== undefined) && (
-          <div style={{ 
-            marginTop: '12px',
-            padding: '8px 12px',
-            backgroundColor: 'rgba(255, 255, 255, 0.05)',
-            borderRadius: '6px',
-            border: '1px solid rgba(255, 255, 255, 0.1)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '8px'
-          }}>
-            {alert.evidence.trust_score !== undefined && (
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ color: 'var(--text-secondary)' }}>Truth Score:</span>
-                <strong style={{ color: alert.evidence.trust_score < 0.5 ? '#ef4444' : '#10b981' }}>
-                  {Math.round(alert.evidence.trust_score * 100)}% (Kinematic Anomaly)
-                </strong>
-              </div>
-            )}
-            {alert.evidence.intent_score !== undefined && (
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ color: 'var(--text-secondary)' }}>Intent Risk:</span>
-                <strong style={{ color: alert.evidence.intent_score > 0.8 ? '#ef4444' : '#f59e0b' }}>
-                  {Math.round(alert.evidence.intent_score * 100)}% (MPA Proximity)
-                </strong>
-              </div>
-            )}
+    <div
+      style={{
+        marginTop: '6px',
+        padding: '12px',
+        backgroundColor: 'rgba(6, 13, 24, 0.85)',
+        borderRadius: '10px',
+        border: '1px solid var(--border-subtle)',
+        borderLeft: `3px solid ${meta.color}`,
+        fontSize: '12px',
+      }}
+    >
+      {/* Human-Readable Reasoning Trace */}
+      <div style={{ marginBottom: '10px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+          <span style={{ fontSize: '11px', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', color: '#cbd5e1' }}>
+            Reasoning Trace
+          </span>
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              setShowRaw((v) => !v);
+            }}
+            style={{
+              fontSize: '10px',
+              color: '#38bdf8',
+              background: 'transparent',
+              border: 'none',
+              cursor: 'pointer',
+              textDecoration: 'underline',
+            }}
+          >
+            {showRaw ? 'Hide Raw' : 'Raw Trace'}
+          </button>
+        </div>
+        <p style={{ color: '#e2e8f0', lineHeight: 1.55 }}>{reasoningText}</p>
+        {showRaw && (
+          <pre
+            className="mono"
+            style={{
+              marginTop: '8px',
+              padding: '8px',
+              borderRadius: '6px',
+              background: 'rgba(0,0,0,0.45)',
+              fontSize: '10px',
+              color: '#94a3b8',
+              overflowX: 'auto',
+            }}
+          >
+            {JSON.stringify(alert.reasoning_trace, null, 2)}
+          </pre>
+        )}
+      </div>
+
+      {/* Evidence Telemetry Badges */}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(2, 1fr)',
+          gap: '6px',
+          marginBottom: '10px',
+        }}
+      >
+        <div style={{ padding: '6px 8px', borderRadius: '6px', background: 'rgba(255,255,255,0.04)' }}>
+          <div style={{ fontSize: '10px', color: 'var(--text-muted)' }}>Coordinates</div>
+          <div className="mono" style={{ fontSize: '11px', color: '#f1f5f9' }}>
+            {alert.position?.lat?.toFixed(4)}, {alert.position?.lon?.toFixed(4)}
+          </div>
+        </div>
+        <div style={{ padding: '6px 8px', borderRadius: '6px', background: 'rgba(255,255,255,0.04)' }}>
+          <div style={{ fontSize: '10px', color: 'var(--text-muted)' }}>Zone</div>
+          <div style={{ fontSize: '11px', color: '#f1f5f9', fontWeight: 500 }}>{alert.zone || 'Open Ocean'}</div>
+        </div>
+
+        {ev.silence_duration_s !== undefined && (
+          <div style={{ padding: '6px 8px', borderRadius: '6px', background: 'rgba(245, 158, 11, 0.08)' }}>
+            <div style={{ fontSize: '10px', color: '#fbbf24' }}>Silence Window</div>
+            <div className="mono" style={{ fontSize: '11px', color: '#f1f5f9' }}>{ev.silence_duration_s}s</div>
           </div>
         )}
 
-        {alert.type === 'IDENTITY_FRAUD' && alert.evidence?.mse && (
-          <div style={{ 
-            marginTop: '8px', 
-            padding: '6px', 
-            backgroundColor: 'rgba(239, 68, 68, 0.1)', 
-            border: '1px solid rgba(239, 68, 68, 0.3)',
-            borderRadius: '4px',
-            color: '#ef4444',
-            fontSize: '11px',
-            fontWeight: '600'
-          }}>
-            🤖 Inference Engine: Trajectory Autoencoder (MSE: {alert.evidence.mse.toFixed(3)})
+        {ev.boundary_proximity_km !== undefined && (
+          <div style={{ padding: '6px 8px', borderRadius: '6px', background: 'rgba(245, 158, 11, 0.08)' }}>
+            <div style={{ fontSize: '10px', color: '#fbbf24' }}>Edge Distance</div>
+            <div className="mono" style={{ fontSize: '11px', color: '#f1f5f9' }}>{ev.boundary_proximity_km} km</div>
+          </div>
+        )}
+
+        {ev.distance_km !== undefined && (
+          <div style={{ padding: '6px 8px', borderRadius: '6px', background: 'rgba(239, 68, 68, 0.1)' }}>
+            <div style={{ fontSize: '10px', color: '#fca5a5' }}>Separation vs Max</div>
+            <div className="mono" style={{ fontSize: '11px', color: '#f1f5f9' }}>
+              {ev.distance_km} / {ev.max_possible_km} km
+            </div>
+          </div>
+        )}
+
+        {ev.conflicting_vessel_id && (
+          <div style={{ padding: '6px 8px', borderRadius: '6px', background: 'rgba(239, 68, 68, 0.1)' }}>
+            <div style={{ fontSize: '10px', color: '#fca5a5' }}>Conflicting Vessel</div>
+            <div className="mono" style={{ fontSize: '11px', color: '#f1f5f9' }}>{ev.conflicting_vessel_id}</div>
+          </div>
+        )}
+
+        {ev.plausibility_score !== undefined && (
+          <div style={{ padding: '6px 8px', borderRadius: '6px', background: 'rgba(56, 189, 248, 0.1)' }}>
+            <div style={{ fontSize: '10px', color: '#7dd3fc' }}>Reappearance Plausibility</div>
+            <div className="mono" style={{ fontSize: '11px', color: '#f1f5f9' }}>
+              {Math.round(ev.plausibility_score * 100)}%
+              {ev.kinematic_anomaly ? ' · JUMP' : ''}
+              {ev.suspected_zone_crossing ? ' · CROSSED' : ''}
+            </div>
+          </div>
+        )}
+
+        {ev.loiter_duration_s !== undefined && (
+          <div style={{ padding: '6px 8px', borderRadius: '6px', background: 'rgba(192, 132, 252, 0.1)' }}>
+            <div style={{ fontSize: '10px', color: '#d8b4fe' }}>Loiter Radius / Dur</div>
+            <div className="mono" style={{ fontSize: '11px', color: '#f1f5f9' }}>
+              {ev.loiter_radius_m}m · {ev.loiter_duration_s}s
+            </div>
           </div>
         )}
       </div>
 
-      {alert.recommended_action && (
-        <div style={{ marginBottom: '16px', padding: '10px', backgroundColor: 'rgba(245, 158, 11, 0.1)', border: '1px solid rgba(245, 158, 11, 0.3)', borderRadius: '6px' }}>
-          <strong style={{ color: '#f59e0b', display: 'block', marginBottom: '4px' }}>Recommended Action</strong>
-          <span style={{ color: 'var(--text-primary)' }}>{alert.recommended_action}</span>
+      {/* Fusion Trust/Intent Scores if present */}
+      {(ev.trust_score !== undefined || ev.intent_score !== undefined) && (
+        <div
+          style={{
+            marginBottom: '10px',
+            padding: '8px 10px',
+            borderRadius: '8px',
+            backgroundColor: 'rgba(255, 255, 255, 0.04)',
+            border: '1px solid var(--border-subtle)',
+            display: 'flex',
+            justifyContent: 'space-between',
+          }}
+        >
+          {ev.trust_score !== undefined && (
+            <span>
+              Trust:{' '}
+              <strong className="mono" style={{ color: ev.trust_score < 0.5 ? '#ef4444' : '#34d399' }}>
+                {Math.round(ev.trust_score * 100)}%
+              </strong>
+            </span>
+          )}
+          {ev.intent_score !== undefined && (
+            <span>
+              Intent Risk:{' '}
+              <strong className="mono" style={{ color: ev.intent_score > 0.8 ? '#ef4444' : '#fbbf24' }}>
+                {Math.round(ev.intent_score * 100)}%
+              </strong>
+            </span>
+          )}
         </div>
       )}
 
-      <div style={{ marginBottom: '16px', display: 'flex', gap: '16px' }}>
-        <div>
-          <span style={{ color: 'var(--text-secondary)' }}>Zone:</span> {alert.zone}
+      {alert.recommended_action && (
+        <div
+          style={{
+            marginBottom: '10px',
+            padding: '8px 10px',
+            backgroundColor: 'rgba(245, 158, 11, 0.1)',
+            border: '1px solid rgba(245, 158, 11, 0.3)',
+            borderRadius: '8px',
+          }}
+        >
+          <div style={{ fontSize: '10px', fontWeight: 700, textTransform: 'uppercase', color: '#fbbf24', marginBottom: '2px' }}>
+            Recommended Action
+          </div>
+          <div style={{ color: '#f8fafc' }}>{alert.recommended_action}</div>
         </div>
-        <div>
-          <span style={{ color: 'var(--text-secondary)' }}>Corroboration:</span>{' '}
-          <span style={{ 
-            color: alert.corroboration.status === 'corroborated' ? '#4CAF50' : 'var(--text-secondary)',
-            fontWeight: alert.corroboration.status === 'corroborated' ? '600' : 'normal'
-          }}>
-            {alert.corroboration.status}
-          </span>
-          {alert.corroboration.source && ` (${alert.corroboration.source})`}
+      )}
+
+      {/* Corroboration Status */}
+      <div
+        style={{
+          marginBottom: '10px',
+          padding: '8px 10px',
+          borderRadius: '8px',
+          background: isCorroborated ? 'rgba(16, 185, 129, 0.1)' : 'rgba(255, 255, 255, 0.03)',
+          border: `1px solid ${isCorroborated ? 'rgba(16, 185, 129, 0.35)' : 'var(--border-subtle)'}`,
+        }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span style={{ color: 'var(--text-secondary)', fontSize: '11px' }}>Corroboration</span>
+          {isCorroborated ? (
+            <span className="mono" style={{ color: '#34d399', fontWeight: 700, fontSize: '11px' }}>
+              CORROBORATED · {(alert.corroboration.source || 'SAR').toUpperCase()}
+              {isStub ? ' (STUB)' : ''}
+            </span>
+          ) : (
+            <span style={{ color: 'var(--text-muted)', fontSize: '11px' }}>No corroboration available</span>
+          )}
         </div>
+        {isCorroborated && ev.tile_id && (
+          <div className="mono" style={{ marginTop: '4px', fontSize: '10px', color: '#94a3b8' }}>
+            Tile: {ev.tile_id} · Det Conf: {Math.round((ev.detection_confidence || 0.85) * 100)}%
+          </div>
+        )}
       </div>
 
-      <button 
-        onClick={(e) => { e.stopPropagation(); exportLeadPackage(alert); }}
-        style={{
-          width: '100%',
-          padding: '8px',
-          backgroundColor: 'rgba(255,255,255,0.1)',
-          border: '1px solid rgba(255,255,255,0.2)',
-          color: 'white',
-          borderRadius: '4px',
-          cursor: 'pointer',
-          fontWeight: '500',
-          transition: 'background 0.2s'
-        }}
-        onMouseOver={(e) => e.target.style.backgroundColor = 'rgba(255,255,255,0.2)'}
-        onMouseOut={(e) => e.target.style.backgroundColor = 'rgba(255,255,255,0.1)'}
-      >
-        Export Lead Package
-      </button>
+      {/* Actions */}
+      <div style={{ display: 'flex', gap: '8px' }}>
+        {onFocusAlert && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              onFocusAlert(alert);
+            }}
+            style={{
+              padding: '7px 10px',
+              backgroundColor: 'rgba(56, 189, 248, 0.14)',
+              border: '1px solid rgba(56, 189, 248, 0.35)',
+              color: '#7dd3fc',
+              borderRadius: '8px',
+              cursor: 'pointer',
+              fontSize: '11px',
+              fontWeight: 600,
+            }}
+          >
+            Locate
+          </button>
+        )}
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            exportLeadPackage(alert);
+          }}
+          style={{
+            flexGrow: 1,
+            padding: '7px 10px',
+            backgroundColor: 'rgba(255, 255, 255, 0.08)',
+            border: '1px solid rgba(255, 255, 255, 0.18)',
+            color: '#f8fafc',
+            borderRadius: '8px',
+            cursor: 'pointer',
+            fontSize: '11px',
+            fontWeight: 600,
+          }}
+        >
+          Export Lead Package (JSON)
+        </button>
+      </div>
+      <div style={{ marginTop: '5px', fontSize: '10px', color: 'var(--text-muted)', textAlign: 'center' }}>
+        Watermark: &ldquo;investigative lead — not legal evidence&rdquo;
+      </div>
     </div>
   );
 }

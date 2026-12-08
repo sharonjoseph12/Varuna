@@ -7,7 +7,6 @@ func (e *Engine) checkGeofence(vs *VesselState, msg AISMessage, ingestTime time.
 	// Tier 1: grid-hash cell lookup — which zones might this position overlap?
 	candidates := e.grid.ZonesAt(msg.Lat, msg.Lon)
 
-	// Track which zones this vessel is currently in
 	currentlyInside := make(map[string]bool)
 
 	for _, zone := range candidates {
@@ -30,15 +29,16 @@ func (e *Engine) checkGeofence(vs *VesselState, msg AISMessage, ingestTime time.
 		// Fire alert only on genuine transition (outside→inside committed)
 		if prevState != MembershipInside && newState == MembershipInside {
 			alert := Alert{
-				AlertID:   newAlertID(),
-				Type:      "geofence_breach",
-				VesselID:  msg.VesselID,
-				Timestamp: time.UnixMilli(msg.TimestampMs).UTC().Format(time.RFC3339),
-				Position:  LatLon{Lat: msg.Lat, Lon: msg.Lon},
-				Zone:      zone.Name,
-				Confidence: 1.0, // geofence is deterministic
-				Evidence:   map[string]interface{}{
-					"distance_to_edge_deg": distToEdge,
+				AlertID:    e.newAlertID(),
+				Type:       "geofence_breach",
+				VesselID:   msg.VesselID,
+				Timestamp:  time.UnixMilli(msg.TimestampMs).UTC().Format(time.RFC3339),
+				Position:   LatLon{Lat: msg.Lat, Lon: msg.Lon},
+				Zone:       zone.Name,
+				Confidence: 1.0,
+				Evidence: map[string]interface{}{
+					"transition":            "entry",
+					"distance_to_edge_deg":  distToEdge,
 					"hysteresis_margin_deg": zone.HysteresisMarginDeg,
 				},
 				ReasoningTrace: ReasoningTrace{
@@ -48,6 +48,7 @@ func (e *Engine) checkGeofence(vs *VesselState, msg AISMessage, ingestTime time.
 					EngineVersion:       "geofence-v1",
 				},
 				Corroboration: Corroboration{Status: "none"},
+				TrackHistory:  vs.TrackSlice(),
 			}
 			e.emitAlert(alert, ingestTime)
 		}
@@ -55,16 +56,17 @@ func (e *Engine) checkGeofence(vs *VesselState, msg AISMessage, ingestTime time.
 		// Fire exit alert
 		if prevState == MembershipInside && newState == MembershipOutside {
 			alert := Alert{
-				AlertID:   newAlertID(),
-				Type:      "geofence_breach",
-				VesselID:  msg.VesselID,
-				Timestamp: time.UnixMilli(msg.TimestampMs).UTC().Format(time.RFC3339),
-				Position:  LatLon{Lat: msg.Lat, Lon: msg.Lon},
-				Zone:      zone.Name,
+				AlertID:    e.newAlertID(),
+				Type:       "geofence_breach",
+				VesselID:   msg.VesselID,
+				Timestamp:  time.UnixMilli(msg.TimestampMs).UTC().Format(time.RFC3339),
+				Position:   LatLon{Lat: msg.Lat, Lon: msg.Lon},
+				Zone:       zone.Name,
 				Confidence: 1.0,
-				Evidence:   map[string]interface{}{
-					"transition":          "exit",
-					"distance_to_edge_deg": distToEdge,
+				Evidence: map[string]interface{}{
+					"transition":            "exit",
+					"distance_to_edge_deg":  distToEdge,
+					"hysteresis_margin_deg": zone.HysteresisMarginDeg,
 				},
 				ReasoningTrace: ReasoningTrace{
 					InputsEvaluated:     []string{"zone_membership_transition", "position", "hysteresis_check"},
@@ -73,15 +75,15 @@ func (e *Engine) checkGeofence(vs *VesselState, msg AISMessage, ingestTime time.
 					EngineVersion:       "geofence-v1",
 				},
 				Corroboration: Corroboration{Status: "none"},
+				TrackHistory:  vs.TrackSlice(),
 			}
 			e.emitAlert(alert, ingestTime)
 		}
 	}
 
-	// For zones not in candidates, if vessel was inside, check if they've exited
+	// For zones not in candidates, if vessel was inside or pending exit, it has clearly exited
 	for zoneID, state := range vs.ZoneMembership {
-		if state == MembershipInside && !currentlyInside[zoneID] {
-			// Not even in a candidate cell anymore — definitely exited
+		if (state == MembershipInside || state == MembershipPendingExit) && !currentlyInside[zoneID] {
 			inCandidate := false
 			for _, z := range candidates {
 				if z.ID == zoneID {
@@ -91,28 +93,30 @@ func (e *Engine) checkGeofence(vs *VesselState, msg AISMessage, ingestTime time.
 			}
 			if !inCandidate {
 				vs.ZoneMembership[zoneID] = MembershipOutside
-				// Find zone for alert
-				for i := range e.zones {
-					if e.zones[i].ID == zoneID {
-						alert := Alert{
-							AlertID:   newAlertID(),
-							Type:      "geofence_breach",
-							VesselID:  msg.VesselID,
-							Timestamp: time.UnixMilli(msg.TimestampMs).UTC().Format(time.RFC3339),
-							Position:  LatLon{Lat: msg.Lat, Lon: msg.Lon},
-							Zone:      e.zones[i].Name,
-							Confidence: 1.0,
-							Evidence:   map[string]interface{}{"transition": "exit"},
-							ReasoningTrace: ReasoningTrace{
-								InputsEvaluated:     []string{"zone_membership_transition", "grid_cell_change"},
-								ThresholdsUsed:      map[string]float64{},
-								ModalitiesAvailable: []string{"ais"},
-								EngineVersion:       "geofence-v1",
-							},
-							Corroboration: Corroboration{Status: "none"},
+				if state == MembershipInside {
+					for i := range e.zones {
+						if e.zones[i].ID == zoneID {
+							alert := Alert{
+								AlertID:    e.newAlertID(),
+								Type:       "geofence_breach",
+								VesselID:   msg.VesselID,
+								Timestamp:  time.UnixMilli(msg.TimestampMs).UTC().Format(time.RFC3339),
+								Position:   LatLon{Lat: msg.Lat, Lon: msg.Lon},
+								Zone:       e.zones[i].Name,
+								Confidence: 1.0,
+								Evidence:   map[string]interface{}{"transition": "exit"},
+								ReasoningTrace: ReasoningTrace{
+									InputsEvaluated:     []string{"zone_membership_transition", "grid_cell_change"},
+									ThresholdsUsed:      map[string]float64{"hysteresis_margin_deg": e.zones[i].HysteresisMarginDeg},
+									ModalitiesAvailable: []string{"ais"},
+									EngineVersion:       "geofence-v1",
+								},
+								Corroboration: Corroboration{Status: "none"},
+								TrackHistory:  vs.TrackSlice(),
+							}
+							e.emitAlert(alert, ingestTime)
+							break
 						}
-						e.emitAlert(alert, ingestTime)
-						break
 					}
 				}
 			}
@@ -126,39 +130,39 @@ func (e *Engine) computeTransition(prev MembershipState, inside bool, distToEdge
 	switch prev {
 	case MembershipOutside:
 		if inside && distToEdge > margin {
-			return MembershipInside // genuine entry — cleared margin
+			return MembershipInside
 		}
 		if inside {
-			return MembershipPendingEntry // inside but within margin — wait
+			return MembershipPendingEntry
 		}
 		return MembershipOutside
 
 	case MembershipInside:
 		if !inside && distToEdge > margin {
-			return MembershipOutside // genuine exit — cleared margin
+			return MembershipOutside
 		}
 		if !inside {
-			return MembershipPendingExit // outside but within margin — wait
+			return MembershipPendingExit
 		}
 		return MembershipInside
 
 	case MembershipPendingEntry:
 		if inside && distToEdge > margin {
-			return MembershipInside // now cleared margin
+			return MembershipInside
 		}
 		if !inside {
-			return MembershipOutside // retreated
+			return MembershipOutside
 		}
-		return MembershipPendingEntry // still within margin
+		return MembershipPendingEntry
 
 	case MembershipPendingExit:
 		if !inside && distToEdge > margin {
-			return MembershipOutside // now cleared margin
+			return MembershipOutside
 		}
 		if inside {
-			return MembershipInside // re-entered
+			return MembershipInside
 		}
-		return MembershipPendingExit // still within margin
+		return MembershipPendingExit
 	}
 	return prev
 }
